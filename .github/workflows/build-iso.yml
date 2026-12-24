@@ -1,0 +1,22 @@
+name: build-iso
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tester le traducteur
+        run: python3 tests/test_looy.py
+      - name: Construire l'ISO dans Debian 13
+        run: docker run --rm --privileged -v "$PWD:/src" debian:trixie bash /src/build.sh
+      - name: Publier dans Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "v0.1.0-dev.${{ github.run_number }}" out/*
+          --prerelease --title "LOOY OS 0.1 dev ${{ github.run_number }}"
+          --notes "ISO de développement : à tester en machine virtuelle."

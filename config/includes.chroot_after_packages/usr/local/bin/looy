@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Traduit une phrase en commande (règles locales, sans IA)."""
+import re, shlex, subprocess, sys, unicodedata
+
+POLI = r"(?:(?:je veux|je voudrais|peux-tu|tu peux|stp) )*"
+VOIR = r"(?:(?:affiche|afficher|montre|montrer|voir|liste|lister|verifie|verifier)(?:-moi)? )?"
+ART = r"(?:(?:le|la|les|mon|ma|mes) |l')?"
+OBJ = ART + r"(?:(?:paquet|logiciel|programme) )?"
+# Ne doit pas finir par "-" : pour apt, "nom-" veut dire désinstaller
+PKG = r"([a-z0-9](?:[a-z0-9+.-]*[a-z0-9+])?)"
+
+# (motif, fabrique des commandes, confirmation obligatoire)
+RULES = [
+    (r"(?:installer|installe) " + OBJ + PKG, lambda x: [["sudo", "apt", "install", x.lower()]], True),
+    (r"(?:desinstaller|desinstalle) " + OBJ + PKG, lambda x: [["sudo", "apt", "remove", x.lower()]], True),
+    (r"(?:chercher|cherche) (?:le )?paquet " + PKG, lambda x: [["apt", "search", x.lower()]], False),
+    (r"(?:mettre|mets) (?:a jour (?:le |mon )?systeme|(?:le |mon )?systeme a jour)",
+     lambda: [["sudo", "apt", "update"], ["sudo", "apt", "upgrade"]], True),
+    (VOIR + ART + r"fichiers(?: caches)?", lambda: [["ls", "-la"]], False),
+    (VOIR + ART + r"espace (?:(?:sur le|du) )?disque", lambda: [["df", "-h"]], False),
+    (VOIR + ART + r"memoire(?: disponible| libre)?", lambda: [["free", "-h"]], False),
+    (VOIR + ART + r"processus", lambda: [["ps", "aux", "--sort=-%mem"]], False),
+    (VOIR + ART + r"adresse ip", lambda: [["ip", "-brief", "address"]], False),
+    (r"(?:verifie|verifier|teste|tester) (?:la |ma )?connexion(?: internet)?",
+     lambda: [["ping", "-c", "3", "debian.org"]], False),
+    (r"(?:creer|cree) (?:un )?dossier (?:(?:appele|nomme) )?(\w[\w .-]*)",
+     lambda x: [["mkdir", "--", x]], True),
+    (r"(?:redemarrer|redemarre)(?: le pc)?", lambda: [["systemctl", "reboot"]], True),
+    (r"(?:eteindre|eteins)(?: le pc)?", lambda: [["systemctl", "poweroff"]], True),
+]
+
+def translate(phrase):
+    text = unicodedata.normalize("NFC", phrase.replace("’", "'")).strip().rstrip(".!?").strip()
+    # Version sans accents, même longueur, pour comparer
+    plain = "".join(unicodedata.normalize("NFD", c)[0] for c in text)
+    for pattern, build, confirm in RULES:
+        m = re.fullmatch(POLI + pattern, plain, re.IGNORECASE)
+        if m:
+            args = [text[m.start(i):m.end(i)] for i in range(1, m.re.groups + 1)]
+            return build(*args), confirm
+    return None
+
+def main(argv):
+    result = translate(" ".join(argv))
+    if not result:
+        print(f"bash: {argv[0] if argv else ''} : commande introuvable", file=sys.stderr)
+        return 127
+    cmds, confirm = result
+    print("→ " + " && ".join(shlex.join(c) for c in cmds))
+    if confirm:
+        try:
+            answer = input("Exécuter ? [o/N] ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+            print()
+        if answer.strip().lower() not in ("o", "oui"):
+            print("Annulé.")
+            return 130
+    for c in cmds:
+        code = subprocess.run(c).returncode
+        if code:
+            return code
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

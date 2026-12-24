@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Fond LOOY OS
+Exec=/usr/local/bin/looy-wallpaper
+OnlyShowIn=XFCE;
