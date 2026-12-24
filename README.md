@@ -7,7 +7,7 @@ Live Debian 13 + XFCE, en français (AZERTY), avec l'installateur Calamares.
 3. L'ISO et son empreinte SHA-256 apparaissent dans Releases.
 
 ## Limites
-- Construction jamais exécutée : le premier lancement peut échouer.
+- Démarrage et terminal testés en machine virtuelle (QEMU) ; installation sur disque pas encore testée.
 - Installateur encore aux couleurs de Debian ; garder Internet connecté pendant l'installation.
 - Pas encore de LOOY AI, de thèmes ni d'écran de démarrage.
 - Tester dans une machine virtuelle avant tout ordinateur réel.

@@ -11,7 +11,7 @@ lb config \
   --distribution trixie \
   --archive-areas "main contrib non-free-firmware" \
   --binary-images iso-hybrid \
-  --bootappend-live "boot=live components locales=fr_FR.UTF-8 keyboard-layouts=fr timezone=Africa/Dakar hostname=looy username=looy" \
+  --bootappend-live "boot=live components locales=fr_FR.UTF-8 keyboard-layouts=fr timezone=Africa/Dakar hostname=looy username=looy user-fullname=LOOY" \
   --iso-application "LOOY OS" \
   --iso-volume "LOOY_OS_0.1"
 cp -r "$SRC/config/." config/
