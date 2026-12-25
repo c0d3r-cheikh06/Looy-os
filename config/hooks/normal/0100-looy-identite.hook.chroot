@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
-sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="LOOY OS 0.1 (base Debian 13)"/; s/^NAME=.*/NAME="LOOY OS"/' /usr/lib/os-release
-printf 'LOOY OS 0.1 \\n \\l\n\n' > /etc/issue
+sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="LOOY OS 0.2 (base Debian 13)"/; s/^NAME=.*/NAME="LOOY OS"/' /usr/lib/os-release
+printf 'LOOY OS 0.2 \\n \\l\n\n' > /etc/issue
 echo ". /usr/share/looy/looy.bash" >> /etc/bash.bashrc
 # Fond par défaut de XFCE remplacé par celui de LOOY
 F=/usr/share/backgrounds/xfce/xfce-x.svg

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Traduit une phrase en commande (règles locales, sans IA)."""
-import re, shlex, subprocess, sys, unicodedata
+"""LOOY : traduit une phrase en commande (règles locales, puis IA si configurée)."""
+import getpass, json, os, re, shlex, subprocess, sys, unicodedata
+import urllib.error, urllib.parse, urllib.request
 
 POLI = r"(?:(?:je veux|je voudrais|peux-tu|tu peux|stp) )*"
 VOIR = r"(?:(?:affiche|afficher|montre|montrer|voir|liste|lister|verifie|verifier)(?:-moi)? )?"
@@ -40,27 +41,305 @@ def translate(phrase):
             return build(*args), confirm
     return None
 
-def main(argv):
-    result = translate(" ".join(argv))
-    if not result:
-        print(f"bash: {argv[0] if argv else ''} : commande introuvable", file=sys.stderr)
-        return 127
-    cmds, confirm = result
-    print("→ " + " && ".join(shlex.join(c) for c in cmds))
-    if confirm:
-        try:
-            answer = input("Exécuter ? [o/N] ")
-        except (EOFError, KeyboardInterrupt):
-            answer = ""
-            print()
-        if answer.strip().lower() not in ("o", "oui"):
-            print("Annulé.")
-            return 130
+# ---------------- IA : seulement pour les phrases que les règles ne connaissent pas ----------------
+CONFIG = os.path.expanduser("~/.config/looy/ia.json")
+FOURNISSEURS = [
+    ("Groq", "https://api.groq.com/openai/v1"),
+    ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    ("OpenAI", "https://api.openai.com/v1"),
+    ("Anthropic Claude", "https://api.anthropic.com/v1"),
+    ("Mistral", "https://api.mistral.ai/v1"),
+    ("OpenRouter", "https://openrouter.ai/api/v1"),
+]
+CONSIGNE = """Tu traduis la demande d'un utilisateur en commande pour Debian 13 (XFCE).
+Réponds uniquement en JSON : {"commandes": [["programme", "argument"]], "explication": "une phrase courte en français"}
+"commandes" contient une commande, ou plusieurs reliées par un tube, dans l'ordre.
+Aucun shell n'est utilisé : pas de ; && > $() ni de jokers (sauf les motifs de find). Utilise ~ pour le dossier personnel.
+Mets "sudo" en premier seulement pour apt ou systemctl.
+Si la demande est floue ou impossible : {"commandes": [], "explication": "pourquoi"}"""
+
+# Le code décide de ce qui peut s'exécuter, jamais l'IA
+AUTORISES = set("""ls df du free ps ip ping ss cat head tail grep sort uniq wc find uname whoami date uptime
+lsblk lsusb lspci which id pwd file stat hostname apt apt-cache mkdir touch cp mv kill pkill systemctl
+journalctl nmcli firefox firefox-esr thunar mousepad""".split())
+GRAPHIQUES = {"firefox", "firefox-esr", "thunar", "mousepad"}
+DESTRUCTEURS = {"rm", "rmdir", "dd", "shred", "wipefs", "fdisk", "cfdisk", "sfdisk", "parted"}
+# Options qui détruisent, écrivent ou lancent un autre programme
+INTERDITS = {
+    "find": ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"],
+    "sort": ["-o", "--output", "--compress-program"],
+    "ss": ["-K", "--kill"],
+    "apt": ["-o", "--option", "-c", "--config-file"],
+    "apt-cache": ["-o", "--option", "-c", "--config-file"],
+    "systemctl": ["-H", "--host", "-M", "--machine", "--root"],
+    "journalctl": ["--vacuum-size", "--vacuum-time", "--vacuum-files", "--rotate"],
+    "ip": ["-b", "-ba", "-bat", "-batc", "-batch"],
+}
+SYSTEMCTL = {"status", "reboot", "poweroff", "suspend", "start", "stop", "restart", "enable", "disable", "list-units"}
+IP = {"a", "addr", "address", "l", "link", "r", "route", "n", "neigh"}
+
+def option_interdite(prog, arg):
+    for f in INTERDITS.get(prog, []):
+        if prog == "ip":
+            if arg == f:
+                return True
+        elif arg == f or arg.startswith(f + "="):
+            return True
+        elif f.startswith("--"):
+            nom = arg.split("=")[0]  # GNU accepte les options longues abrégées
+            if nom.startswith("--") and len(nom) > 2 and f.startswith(nom):
+                return True
+        elif len(f) == 2 and arg.startswith("-") and not arg.startswith("--") and f[1] in arg[1:]:
+            return True
+    return False
+
+def lisible(cmds):
+    return (isinstance(cmds, list) and 0 < len(cmds) <= 4 and all(
+        isinstance(c, list) and c and all(isinstance(a, str) and a.isprintable() for a in c) for c in cmds))
+
+def verifier(cmds):
+    """Renvoie None si la commande peut s'exécuter, sinon la raison du refus."""
+    if not lisible(cmds):
+        return "réponse illisible"
     for c in cmds:
-        code = subprocess.run(c).returncode
+        if c[0] == "sudo":
+            if len(cmds) > 1 or len(c) < 2 or c[1] not in ("apt", "systemctl"):
+                return "usage de sudo non autorisé"
+            c = c[1:]
+        prog, args = c[0], c[1:]
+        if prog in DESTRUCTEURS or prog.startswith("mkfs"):
+            return "commande destructrice"
+        if prog not in AUTORISES:
+            return f"« {prog} » n'est pas dans la liste autorisée"
+        if any(option_interdite(prog, a) for a in args):
+            return "option dangereuse"
+        mots = [a for a in args if not a.startswith("-")]
+        if prog == "systemctl" and mots[:1] and mots[0] not in SYSTEMCTL:
+            return "action systemctl non autorisée"
+        if prog == "ip" and mots[:1] and mots[0] not in IP:
+            return "action réseau non autorisée"
+    return None
+
+def preparer(cmds):
+    prets = []
+    for c in cmds:
+        c = [os.path.expanduser(a) if a.startswith("~") else a for a in c]
+        if c[0] in ("cp", "mv"):
+            c.insert(1, "-i")  # demande avant d'écraser un fichier
+        prets.append(c)
+    return prets
+
+def url_sure(url):
+    u = urllib.parse.urlparse(url)
+    return u.scheme == "https" or (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))
+
+class SansRedirection(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None  # la clé ne doit pas suivre une redirection
+
+def appeler(cfg, chemin, corps=None):
+    entetes = {"User-Agent": "LOOY-OS/0.2", "Content-Type": "application/json"}
+    if cfg["type"] == "anthropic":
+        entetes.update({"x-api-key": cfg["cle"], "anthropic-version": "2023-06-01"})
+    elif cfg["cle"]:
+        entetes["Authorization"] = "Bearer " + cfg["cle"]
+    data = None if corps is None else json.dumps(corps).encode()
+    requete = urllib.request.Request(cfg["url"] + chemin, data=data, headers=entetes)
+    with urllib.request.build_opener(SansRedirection).open(requete, timeout=30) as r:
+        return json.load(r)
+
+def demander(cfg, phrase):
+    message = [{"role": "user", "content": phrase}]
+    if cfg["type"] == "anthropic":
+        rep = appeler(cfg, "/messages", {"model": cfg["modele"], "max_tokens": 1024,
+                                         "system": CONSIGNE, "messages": message})
+        texte = "".join(b.get("text", "") for b in rep["content"])
+    else:
+        rep = appeler(cfg, "/chat/completions", {"model": cfg["modele"],
+                      "messages": [{"role": "system", "content": CONSIGNE}] + message})
+        texte = rep["choices"][0]["message"]["content"]
+    obj = json.loads(texte[texte.index("{"):texte.rindex("}") + 1])
+    return obj.get("commandes") or [], str(obj.get("explication", ""))
+
+def message_erreur(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return {401: "clé API refusée", 403: "accès refusé par le fournisseur",
+                404: "modèle ou adresse introuvable",
+                429: "limite de requêtes atteinte, réessaie plus tard"}.get(e.code, f"erreur {e.code} du fournisseur")
+    if isinstance(e, OSError):
+        return "connexion impossible (vérifie Internet)"
+    return "réponse de l'IA illisible"
+
+def charger():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+def enregistrer(cfg):
+    os.makedirs(os.path.dirname(CONFIG), mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(cfg, f)
+    os.chmod(CONFIG, 0o600)
+
+def choisir_modele(cfg):
+    try:
+        ids = sorted(m["id"].removeprefix("models/") for m in appeler(cfg, "/models")["data"])
+    except Exception as e:
+        print("Liste des modèles indisponible : " + message_erreur(e))
+        ids = []
+    exclus = r"whisper|tts|embed|guard|image|orpheus|moderation|transcri|audio|realtime|dall|veo"
+    ids = [i for i in ids if i.isprintable() and not re.search(exclus, i, re.I)][:30]
+    for n, i in enumerate(ids, 1):
+        print(f"  {n}. {i}")
+    rep = input("Numéro ou nom du modèle : ").strip()
+    return ids[int(rep) - 1] if rep.isdigit() and 0 < int(rep) <= len(ids) else rep
+
+def configurer():
+    print("Choisis ton IA :")
+    for n, (nom, _) in enumerate(FOURNISSEURS, 1):
+        print(f"  {n}. {nom}")
+    autre = len(FOURNISSEURS) + 1
+    print(f"  {autre}. Autre (API compatible OpenAI, par exemple Ollama en local)")
+    rep = input("Numéro : ").strip()
+    if not rep.isdigit() or not 0 < int(rep) <= autre:
+        print("Choix invalide.")
+        return 1
+    if int(rep) == autre:
+        nom, url = "IA personnalisée", input("Adresse de l'API : ").strip().rstrip("/")
+    else:
+        nom, url = FOURNISSEURS[int(rep) - 1]
+    if not url_sure(url):
+        print("Adresse refusée : il faut https:// (ou une IA locale).")
+        return 1
+    cfg = {"nom": nom, "url": url, "type": "anthropic" if nom.startswith("Anthropic") else "openai",
+           "cle": getpass.getpass("Clé API (elle ne s'affiche pas) : ").strip()}
+    cfg["modele"] = choisir_modele(cfg)
+    print("Test en cours…")
+    try:
+        demander(cfg, "affiche la date")
+    except Exception as e:
+        print("Échec du test : " + message_erreur(e))
+        return 1
+    enregistrer(cfg)
+    print(f"IA prête. Les phrases inconnues seront envoyées à {nom} ({cfg['modele']}).")
+    return 0
+
+def confirmer():
+    try:
+        return input("Exécuter ? [o/N] ").strip().lower() in ("o", "oui")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+def executer(cmds):
+    try:
+        if len(cmds) == 1 and cmds[0][0] in GRAPHIQUES:
+            subprocess.Popen(cmds[0], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return 0
+        procs, entree = [], None
+        for i, c in enumerate(cmds):
+            p = subprocess.Popen(c, stdin=entree, stdout=None if i == len(cmds) - 1 else subprocess.PIPE)
+            if entree:
+                entree.close()
+            entree = p.stdout
+            procs.append(p)
+        return [p.wait() for p in procs][-1]
+    except FileNotFoundError as e:
+        print(f"Programme absent : {e.filename}")
+        return 127
+
+def avec_regles(cmds, confirmation):
+    print("→ " + " && ".join(shlex.join(c) for c in cmds))
+    if confirmation and not confirmer():
+        print("Annulé.")
+        return 130
+    for c in cmds:
+        code = executer([c])
         if code:
             return code
     return 0
+
+def avec_ia(cfg, phrase):
+    print(f"(demande envoyée à {cfg['nom']})")
+    try:
+        cmds, explication = demander(cfg, phrase)
+    except Exception as e:
+        print("IA : " + message_erreur(e))
+        return 1
+    explication = "".join(x for x in explication if x.isprintable())[:200]
+    if not cmds:
+        print("IA : " + (explication or "je n'ai pas compris"))
+        return 1
+    raison = verifier(cmds)
+    if raison == "réponse illisible":
+        print("IA : " + raison)
+        return 1
+    cmds = preparer(cmds)
+    print("→ " + " | ".join(shlex.join(c) for c in cmds))
+    if explication:
+        print("  " + explication)
+    if raison:
+        print(f"LOOY ne l'exécute pas : {raison}.")
+        return 1
+    if not confirmer():
+        print("Annulé.")
+        return 130
+    return executer(cmds)
+
+def envoyable(argv):
+    # Ni faute de frappe d'un seul mot, ni texte ressemblant à un secret
+    return len(argv) >= 2 and not any("=" in a or "@" in a or len(a) > 40 for a in argv)
+
+AIDE = """ia config   : choisir une IA et saisir sa clé API
+ia          : écrire une demande libre (apostrophes acceptées)
+ia oublier  : supprimer la clé enregistrée"""
+
+def traiter(argv):
+    if argv[:1] == ["ia"]:
+        reste = argv[1:]
+        if reste == ["config"]:
+            return configurer()
+        if reste == ["aide"]:
+            print(AIDE)
+            return 0
+        if reste == ["oublier"]:
+            if os.path.exists(CONFIG):
+                os.remove(CONFIG)
+            print("Clé supprimée.")
+            return 0
+        phrase = " ".join(reste) or input("Ta demande : ").strip()
+        if not phrase:
+            return 0
+        regle = translate(phrase)
+        if regle:
+            return avec_regles(*regle)
+        cfg = charger()
+        if not cfg:
+            print("Aucune IA configurée : tape « ia config ».")
+            return 1
+        return avec_ia(cfg, phrase)
+    phrase = " ".join(argv)
+    regle = translate(phrase)
+    if regle:
+        return avec_regles(*regle)
+    if envoyable(argv):
+        cfg = charger()
+        if cfg:
+            return avec_ia(cfg, phrase)
+        print("Phrase inconnue. Pour utiliser une IA, tape « ia config ».", file=sys.stderr)
+        return 127
+    print(f"bash: {argv[0] if argv else ''} : commande introuvable", file=sys.stderr)
+    return 127
+
+def main(argv):
+    try:
+        return traiter(argv)
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return 130
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

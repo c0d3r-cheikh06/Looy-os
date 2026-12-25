@@ -17,6 +17,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
-          gh release create "v0.1.0-dev.${{ github.run_number }}" out/*
-          --prerelease --title "LOOY OS 0.1 dev ${{ github.run_number }}"
+          gh release create "v0.2.0-dev.${{ github.run_number }}" out/*
+          --prerelease --title "LOOY OS 0.2 dev ${{ github.run_number }}"
           --notes "ISO de développement : à tester en machine virtuelle."

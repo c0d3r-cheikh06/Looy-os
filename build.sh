@@ -13,11 +13,11 @@ lb config \
   --binary-images iso-hybrid \
   --bootappend-live "boot=live components locales=fr_FR.UTF-8 keyboard-layouts=fr timezone=Africa/Dakar hostname=looy username=looy user-fullname=LOOY" \
   --iso-application "LOOY OS" \
-  --iso-volume "LOOY_OS_0.1"
+  --iso-volume "LOOY_OS_0.2"
 cp -r "$SRC/config/." config/
 chmod +x config/hooks/normal/*.hook.chroot config/includes.chroot_after_packages/usr/local/bin/*
 lb build
 mkdir -p "$SRC/out"
-cp live-image-amd64.hybrid.iso "$SRC/out/looy-os-0.1-amd64.iso"
+cp live-image-amd64.hybrid.iso "$SRC/out/looy-os-0.2-amd64.iso"
 cd "$SRC/out"
-sha256sum looy-os-0.1-amd64.iso > looy-os-0.1-amd64.iso.sha256
+sha256sum looy-os-0.2-amd64.iso > looy-os-0.2-amd64.iso.sha256
